@@ -1,0 +1,553 @@
+import tkinter as tk
+from tkinter import ttk, messagebox
+import json
+import time
+import threading
+import os
+from urllib.parse import urlparse
+import websocket
+
+
+CONFIG_FILE = "voice_config.json"
+
+CREDIT_COLORS = ["#5865f2", "#23a55a", "#f0b232", "#eb459e", "#00b0f4", "#ed4245"]
+CREDIT_FONTS = [
+    ("Consolas", 12, "bold"),
+    ("Arial", 12, "bold italic"),
+    ("Courier", 12, "bold"),
+    ("Times", 12, "bold italic"),
+    ("Verdana", 12, "bold"),
+]
+
+
+class DiscordVoiceApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Discord Voice Client")
+        self.root.geometry("450x700")
+        self.root.minsize(340, 560)
+        self.root.configure(bg="#1e1f22")
+
+        self.ws = None
+        self.is_running = False
+        self.connected_time = None
+        self.show_token = False
+        self.style_index = 0
+
+        self.setup_styles()
+        self.build_ui()
+        self.load_config()
+        self.update_timer_loop()
+        self.animate_credit_style()
+
+    def setup_styles(self):
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure(
+            "TCombobox",
+            fieldbackground="#2b2d31",
+            background="#313338",
+            foreground="#f2f3f5",
+            arrowcolor="#f2f3f5",
+            borderwidth=0,
+        )
+
+    def build_ui(self):
+        # Clean Header
+        header = tk.Frame(self.root, bg="#2b2d31", padx=14, pady=10)
+        header.pack(fill="x")
+
+        tk.Label(
+            header,
+            text="Discord Voice Manager",
+            font=("Arial", 13, "bold"),
+            bg="#2b2d31",
+            fg="#ffffff",
+        ).pack()
+
+        tk.Label(
+            header,
+            text="Voice connection UI with timer & proxy support",
+            font=("Arial", 8),
+            bg="#2b2d31",
+            fg="#949ba4",
+        ).pack(pady=(2, 0))
+
+        # Status & Timer Card
+        status_card = tk.Frame(self.root, bg="#2b2d31", padx=14, pady=10)
+        status_card.pack(fill="x", padx=14, pady=(10, 6))
+
+        top_status = tk.Frame(status_card, bg="#2b2d31")
+        top_status.pack(fill="x")
+
+        self.status_dot = tk.Label(
+            top_status,
+            text="● Disconnected",
+            font=("Arial", 10, "bold"),
+            bg="#2b2d31",
+            fg="#f23f43",
+        )
+        self.status_dot.pack(side="left")
+
+        self.timer_label = tk.Label(
+            top_status,
+            text="00:00:00",
+            font=("Consolas", 13, "bold"),
+            bg="#2b2d31",
+            fg="#23a55a",
+        )
+        self.timer_label.pack(side="right")
+
+        tk.Label(
+            status_card,
+            text="Time in Voice Channel",
+            font=("Arial", 8),
+            bg="#2b2d31",
+            fg="#949ba4",
+        ).pack(anchor="e")
+
+        # 4 Input Boxes
+        form_frame = tk.Frame(self.root, bg="#1e1f22", padx=14)
+        form_frame.pack(fill="x", pady=2)
+
+        # 1. Token
+        tk.Label(
+            form_frame,
+            text="1. Token:",
+            font=("Arial", 10, "bold"),
+            bg="#1e1f22",
+            fg="#dbdee1",
+        ).pack(anchor="w", pady=(4, 2))
+
+        token_row = tk.Frame(form_frame, bg="#2b2d31")
+        token_row.pack(fill="x")
+
+        self.token_entry = tk.Entry(
+            token_row,
+            show="*",
+            font=("Arial", 10),
+            bg="#2b2d31",
+            fg="#ffffff",
+            insertbackground="#ffffff",
+            relief="flat",
+            bd=6,
+        )
+        self.token_entry.pack(side="left", fill="x", expand=True)
+
+        self.toggle_btn = tk.Button(
+            token_row,
+            text="SHOW",
+            command=self.toggle_token_visibility,
+            bg="#313338",
+            fg="#dbdee1",
+            font=("Arial", 8, "bold"),
+            relief="flat",
+            padx=10,
+            cursor="hand2",
+        )
+        self.toggle_btn.pack(side="right", fill="y")
+
+        # 2. Guild ID
+        tk.Label(
+            form_frame,
+            text="2. Guild ID:",
+            font=("Arial", 10, "bold"),
+            bg="#1e1f22",
+            fg="#dbdee1",
+        ).pack(anchor="w", pady=(6, 2))
+        self.guild_entry = self.create_styled_entry(form_frame)
+
+        # 3. Channel ID
+        tk.Label(
+            form_frame,
+            text="3. Channel ID:",
+            font=("Arial", 10, "bold"),
+            bg="#1e1f22",
+            fg="#dbdee1",
+        ).pack(anchor="w", pady=(6, 2))
+        self.channel_entry = self.create_styled_entry(form_frame)
+
+        # 4. Proxy
+        tk.Label(
+            form_frame,
+            text="4. Proxy (Optional):",
+            font=("Arial", 10, "bold"),
+            bg="#1e1f22",
+            fg="#dbdee1",
+        ).pack(anchor="w", pady=(6, 2))
+        self.proxy_entry = self.create_styled_entry(form_frame)
+        tk.Label(
+            form_frame,
+            text="Example: http://user:pass@127.0.0.1:8080 or socks5://127.0.0.1:1080",
+            font=("Arial", 8),
+            bg="#1e1f22",
+            fg="#949ba4",
+            wraplength=410,
+            justify="left",
+        ).pack(anchor="w", pady=(2, 2))
+
+        # Voice & Presence Options
+        options_frame = tk.Frame(self.root, bg="#2b2d31", padx=10, pady=8)
+        options_frame.pack(fill="x", padx=14, pady=6)
+        options_frame.columnconfigure(1, weight=1)
+
+        tk.Label(
+            options_frame,
+            text="Status:",
+            font=("Arial", 9, "bold"),
+            bg="#2b2d31",
+            fg="#dbdee1",
+        ).grid(row=0, column=0, sticky="w", padx=(0, 6))
+
+        self.status_var = tk.StringVar(value="dnd")
+        status_combo = ttk.Combobox(
+            options_frame,
+            textvariable=self.status_var,
+            values=["dnd", "online", "idle", "invisible"],
+            state="readonly",
+            width=9,
+        )
+        status_combo.grid(row=0, column=1, sticky="w")
+
+        self.mute_var = tk.BooleanVar(value=True)
+        self.deaf_var = tk.BooleanVar(value=True)
+
+        tk.Checkbutton(
+            options_frame,
+            text="Self Mute",
+            variable=self.mute_var,
+            font=("Arial", 9),
+            bg="#2b2d31",
+            fg="#dbdee1",
+            selectcolor="#1e1f22",
+            activebackground="#2b2d31",
+            activeforeground="#ffffff",
+        ).grid(row=0, column=2, padx=(8, 6))
+
+        tk.Checkbutton(
+            options_frame,
+            text="Self Deafen",
+            variable=self.deaf_var,
+            font=("Arial", 9),
+            bg="#2b2d31",
+            fg="#dbdee1",
+            selectcolor="#1e1f22",
+            activebackground="#2b2d31",
+            activeforeground="#ffffff",
+        ).grid(row=0, column=3)
+
+        # Action Buttons
+        btn_frame = tk.Frame(self.root, bg="#1e1f22", padx=14)
+        btn_frame.pack(fill="x", pady=4)
+
+        self.connect_btn = tk.Button(
+            btn_frame,
+            text="Connect",
+            command=self.start_connection,
+            bg="#23a55a",
+            fg="#ffffff",
+            font=("Arial", 10, "bold"),
+            relief="flat",
+            pady=8,
+            cursor="hand2",
+        )
+        self.connect_btn.pack(side="left", fill="x", expand=True, padx=(0, 3))
+
+        self.disconnect_btn = tk.Button(
+            btn_frame,
+            text="Disconnect",
+            command=self.stop_connection,
+            bg="#da373c",
+            fg="#ffffff",
+            font=("Arial", 10, "bold"),
+            relief="flat",
+            pady=8,
+            state="disabled",
+            cursor="hand2",
+        )
+        self.disconnect_btn.pack(side="left", fill="x", expand=True, padx=3)
+
+        self.save_btn = tk.Button(
+            btn_frame,
+            text="Save",
+            command=self.save_config,
+            bg="#5865f2",
+            fg="#ffffff",
+            font=("Arial", 10, "bold"),
+            relief="flat",
+            pady=8,
+            cursor="hand2",
+        )
+        self.save_btn.pack(side="left", fill="x", expand=True, padx=(3, 0))
+
+        # Logs Container (Logs + Animated Dev Credit at the bottom)
+        tk.Label(
+            self.root,
+            text="Logs:",
+            font=("Arial", 9, "bold"),
+            bg="#1e1f22",
+            fg="#949ba4",
+        ).pack(anchor="w", padx=14, pady=(6, 2))
+
+        logs_container = tk.Frame(self.root, bg="#111214")
+        logs_container.pack(fill="both", expand=True, padx=14, pady=(0, 12))
+
+        self.log_box = tk.Text(
+            logs_container,
+            height=4,
+            bg="#111214",
+            fg="#b5bac1",
+            font=("Consolas", 9),
+            relief="flat",
+            padx=8,
+            pady=6,
+            state="disabled",
+            wrap="word",
+        )
+        self.log_box.pack(fill="both", expand=True)
+
+        # Divider + Credit inside the bottom of Logs box
+        tk.Frame(logs_container, bg="#2b2d31", height=1).pack(fill="x", padx=8)
+
+        self.credit_label = tk.Label(
+            logs_container,
+            text="Dev By: $kype",
+            font=CREDIT_FONTS[0],
+            bg="#111214",
+            fg=CREDIT_COLORS[0],
+            pady=6,
+        )
+        self.credit_label.pack(fill="x")
+
+    def animate_credit_style(self):
+        color = CREDIT_COLORS[self.style_index % len(CREDIT_COLORS)]
+        font = CREDIT_FONTS[self.style_index % len(CREDIT_FONTS)]
+        self.credit_label.config(fg=color, font=font)
+        self.style_index += 1
+        self.root.after(800, self.animate_credit_style)
+
+    def create_styled_entry(self, parent):
+        entry = tk.Entry(
+            parent,
+            font=("Arial", 10),
+            bg="#2b2d31",
+            fg="#ffffff",
+            insertbackground="#ffffff",
+            relief="flat",
+            bd=6,
+        )
+        entry.pack(fill="x")
+        return entry
+
+    def toggle_token_visibility(self):
+        self.show_token = not self.show_token
+        self.token_entry.config(show="" if self.show_token else "*")
+        self.toggle_btn.config(text="HIDE" if self.show_token else "SHOW")
+
+    def log(self, message):
+        def _append():
+            timestamp = time.strftime("%H:%M:%S")
+            self.log_box.config(state="normal")
+            self.log_box.insert("end", f"[{timestamp}] {message}\n")
+            self.log_box.see("end")
+            self.log_box.config(state="disabled")
+
+        self.root.after(0, _append)
+
+    def save_config(self):
+        data = {
+            "token": self.token_entry.get().strip(),
+            "guild_id": self.guild_entry.get().strip(),
+            "channel_id": self.channel_entry.get().strip(),
+            "proxy": self.proxy_entry.get().strip(),
+            "status": self.status_var.get(),
+            "mute": self.mute_var.get(),
+            "deaf": self.deaf_var.get(),
+        }
+        try:
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            self.log("Saved configuration.")
+        except Exception as e:
+            self.log(f"Save error: {e}")
+
+    def load_config(self):
+        if not os.path.exists(CONFIG_FILE):
+            return
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            self.token_entry.insert(0, data.get("token", ""))
+            self.guild_entry.insert(0, data.get("guild_id", ""))
+            self.channel_entry.insert(0, data.get("channel_id", ""))
+            self.proxy_entry.insert(0, data.get("proxy", ""))
+            self.status_var.set(data.get("status", "dnd"))
+            self.mute_var.set(data.get("mute", True))
+            self.deaf_var.set(data.get("deaf", True))
+            self.log("Loaded saved configuration.")
+        except Exception as e:
+            self.log(f"Load error: {e}")
+
+    def parse_proxy(self, proxy_str):
+        if not proxy_str:
+            return {}
+        if "://" not in proxy_str:
+            proxy_str = "http://" + proxy_str
+        parsed = urlparse(proxy_str)
+        opts = {
+            "proxy_type": parsed.scheme or "http",
+            "http_proxy_host": parsed.hostname,
+            "http_proxy_port": parsed.port,
+        }
+        if parsed.username and parsed.password:
+            opts["http_proxy_auth"] = (parsed.username, parsed.password)
+        return opts
+
+    def start_connection(self):
+        token = self.token_entry.get().strip()
+        guild_id = self.guild_entry.get().strip()
+        channel_id = self.channel_entry.get().strip()
+        proxy_str = self.proxy_entry.get().strip()
+
+        if not token or not guild_id or not channel_id:
+            messagebox.showwarning(
+                "Missing Fields",
+                "Please enter Token, Guild ID, and Channel ID.",
+            )
+            return
+
+        self.is_running = True
+        self.connect_btn.config(state="disabled")
+        self.disconnect_btn.config(state="normal")
+        self.status_dot.config(text="● Connecting...", fg="#f0b232")
+        self.log("Connecting to Discord Gateway...")
+
+        threading.Thread(
+            target=self.run_ws,
+            args=(token, guild_id, channel_id, proxy_str),
+            daemon=True,
+        ).start()
+
+    def stop_connection(self):
+        self.is_running = False
+        self.connected_time = None
+        if self.ws:
+            try:
+                self.ws.close()
+            except Exception:
+                pass
+        self.reset_ui_disconnected("Disconnected manually.")
+
+    def reset_ui_disconnected(self, reason):
+        def _update():
+            self.status_dot.config(text="● Disconnected", fg="#f23f43")
+            self.timer_label.config(text="00:00:00")
+            self.connect_btn.config(state="normal")
+            self.disconnect_btn.config(state="disabled")
+            self.log(reason)
+
+        self.root.after(0, _update)
+
+    def run_ws(self, token, guild_id, channel_id, proxy_str):
+        ws_url = "wss://gateway.discord.gg/?v=9&encoding=json"
+
+        def on_open(ws):
+            self.log("Connected. Sending auth and voice state...")
+            auth = {
+                "op": 2,
+                "d": {
+                    "token": token,
+                    "properties": {
+                        "$os": "linux",
+                        "$browser": "Chrome",
+                        "$device": "pc",
+                    },
+                    "presence": {
+                        "status": self.status_var.get(),
+                        "afk": False,
+                    },
+                },
+            }
+            ws.send(json.dumps(auth))
+
+            voice_state = {
+                "op": 4,
+                "d": {
+                    "guild_id": guild_id,
+                    "channel_id": channel_id,
+                    "self_mute": self.mute_var.get(),
+                    "self_deaf": self.deaf_var.get(),
+                },
+            }
+            ws.send(json.dumps(voice_state))
+            self.connected_time = time.time()
+            self.root.after(
+                0, lambda: self.status_dot.config(text="● In Voice", fg="#23a55a")
+            )
+            self.log(f"Joined voice channel: {channel_id}")
+
+        def on_message(ws, message):
+            data = json.loads(message)
+            op = data.get("op")
+            if op == 10:
+                interval = data["d"]["heartbeat_interval"] / 1000.0
+                self.log(f"Heartbeat interval: {interval:.1f}s")
+                threading.Thread(
+                    target=self.heartbeat_loop, args=(interval, ws), daemon=True
+                ).start()
+            elif data.get("t") == "READY":
+                user = data.get("d", {}).get("user", {}).get("username", "Unknown")
+                self.log(f"Logged in as: {user}")
+
+        def on_error(ws, error):
+            self.log(f"WebSocket error: {error}")
+
+        def on_close(ws, close_status_code, close_msg):
+            self.is_running = False
+            self.connected_time = None
+            self.reset_ui_disconnected(
+                f"Connection closed (code: {close_status_code or 'N/A'})."
+            )
+
+        try:
+            proxy_opts = self.parse_proxy(proxy_str)
+            if proxy_opts:
+                self.log(
+                    f"Using proxy: {proxy_opts.get('proxy_type')}://{proxy_opts.get('http_proxy_host')}:{proxy_opts.get('http_proxy_port')}"
+                )
+            self.ws = websocket.WebSocketApp(
+                ws_url,
+                on_open=on_open,
+                on_message=on_message,
+                on_error=on_error,
+                on_close=on_close,
+            )
+            self.ws.run_forever(**proxy_opts)
+        except Exception as e:
+            self.is_running = False
+            self.connected_time = None
+            self.reset_ui_disconnected(f"Failed to run: {e}")
+
+    def heartbeat_loop(self, interval, ws):
+        while self.is_running:
+            time.sleep(interval)
+            if not self.is_running:
+                break
+            try:
+                ws.send(json.dumps({"op": 1, "d": None}))
+            except Exception:
+                break
+
+    def update_timer_loop(self):
+        if self.is_running and self.connected_time:
+            elapsed = int(time.time() - self.connected_time)
+            hours, remainder = divmod(elapsed, 3600)
+            minutes, seconds = divmod(remainder, 60)
+            self.timer_label.config(text=f"{hours:02d}:{minutes:02d}:{seconds:02d}")
+        self.root.after(1000, self.update_timer_loop)
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = DiscordVoiceApp(root)
+    root.mainloop()
